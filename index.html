@@ -1,0 +1,620 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#080d19">
+  <title>RIFT ARENA VR</title>
+  <style>
+    :root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#080d19;color:#edf6ff}
+    *{box-sizing:border-box}
+    html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#080d19}
+    body{display:block}
+    #game{position:fixed;inset:0;width:100%;height:100%;display:block}
+    /* Official Three.js WebXR entry control, positioned like a compact headset VR tile. */
+    #VRButton{position:fixed!important;display:flex;left:auto!important;right:18px!important;bottom:18px!important;z-index:20!important;width:76px!important;height:60px!important;min-width:76px!important;padding:0!important;align-items:center!important;justify-content:center!important;border:1px solid #6beaff!important;border-radius:10px!important;background:linear-gradient(145deg,#12344c,#071525)!important;color:#eafaff!important;font:900 13px system-ui,sans-serif!important;letter-spacing:.04em!important;box-shadow:0 5px 24px #00b8e866!important;opacity:1!important;cursor:pointer!important;touch-action:manipulation}
+    #VRButton:active{transform:scale(.96)}
+    #VRButton:disabled{opacity:.65!important;cursor:not-allowed!important}
+    #vr-status{position:fixed;left:14px;bottom:18px;z-index:9;max-width:min(65vw,390px);padding:8px 11px;border:1px solid #28435c;border-radius:9px;background:#071321d9;color:#b9d1e6;font-size:11px;line-height:1.4;pointer-events:none}
+    #audio-values{display:none}
+  </style>
+</head>
+<body>
+  <canvas id="game" aria-label="Rift Arena 3D VR game"></canvas>
+  <div id="vr-status" role="status" aria-live="polite">Loading arena…</div>
+  <div id="audio-values" aria-hidden="true">
+    <input id="master" type="range" min="0" max="100" value="65"><output id="masterOut">65%</output>
+    <input id="sfx" type="range" min="0" max="100" value="80"><output id="sfxOut">80%</output>
+  </div>
+
+  <script type="module">
+    // Load the engine dynamically so a blocked CDN never leaves a silent, endless
+    // static-import screen. The second CDN is a fallback for Quest Browser.
+    const message = document.querySelector('#vr-status');
+    const canvas = document.querySelector('#game');
+    const vrButton = document.createElement('button');
+    vrButton.id = 'VRButton'; vrButton.type = 'button'; vrButton.textContent = 'VR';
+    vrButton.disabled = true; vrButton.title = 'Enter immersive VR'; vrButton.style.display='none';
+    document.body.appendChild(vrButton);
+    function withTimeout(promise, ms, label) {
+      return Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(label + ' timed out')), ms))]);
+    }
+    async function loadThree() {
+      const urls = [
+        'https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js',
+        'https://unpkg.com/three@0.180.0/build/three.module.js'
+      ];
+      let lastError;
+      for (const url of urls) {
+        try { return await withTimeout(import(url), 14000, '3D engine download'); }
+        catch (error) { lastError = error; console.warn('Three.js source failed:', url, error); }
+      }
+      throw new Error('Could not download the 3D engine from either source. Check the Quest browser internet connection, then reload. ' + (lastError?.message || ''));
+    }
+    let THREE;
+    try {
+      message.textContent = 'Starting 3D engine…';
+      THREE = await loadThree();
+    } catch (error) {
+      console.error(error);
+      message.textContent = 'ENGINE LOAD FAILED: ' + error.message;
+      vrButton.disabled = true;
+      throw error;
+    }
+    const masterInput = document.querySelector('#master');
+    const sfxInput = document.querySelector('#sfx');
+    const masterOut = document.querySelector('#masterOut');
+    const sfxOut = document.querySelector('#sfxOut');
+
+    let renderer, scene, camera, rig, clock;
+    let ready = false, inVR = false, mode = 'arena', paused = false, xrUsesLocalFloor = true;
+    let playerHP = 100, score = 0, wave = 1, nextWaveTimer = 0;
+    let masterGain, sfxGain, ambienceGain, audioContext;
+    let masterVolume = 0.65, sfxVolume = 0.8;
+    let menuGroup, hudTexture, hudCanvas, hudCtx, hudMaterial;
+    let menuVisible = true, blockHeld = false;
+    let lastHUD = 0, snapCooldown = 0, knockoutTimer = 0;
+    const enemies = [], props = [], particles = [], buttons3D = [];
+    const controllers = [], grips = [], hands = [], rays = [];
+        const handPinching = [false, false];
+    const raycaster = new THREE.Raycaster();
+    const tempOrigin = new THREE.Vector3(), tempDirection = new THREE.Vector3();
+    const forward = new THREE.Vector3(), right = new THREE.Vector3(), moveVec = new THREE.Vector3();
+    const clockDeltaMax = 0.035;
+    const arenaRadius = 11.25;
+    // Keep immersive-vr independent from optional room/floor features. A required
+    // feature can make the browser show its Enter VR offer but reject the session
+    // when that feature is not available on the current headset/browser build.
+    // Quest Browser rejected the previous optional-feature bundle. Start with the
+    // smallest possible immersive session, then use the universally supported
+    // local reference space. This prioritizes entering VR over optional features.
+    const xrSessionConfig = undefined;
+
+    const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+    const say = (text) => { message.textContent = text; };
+    const stdMat = (color, roughness=0.55, metalness=0.25) => new THREE.MeshStandardMaterial({color, roughness, metalness});
+
+    function startAudio(){
+      try {
+        if(!audioContext){
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if(!AC) return;
+          audioContext = new AC();
+          masterGain = audioContext.createGain();
+          sfxGain = audioContext.createGain();
+          ambienceGain = audioContext.createGain();
+          sfxGain.connect(masterGain); ambienceGain.connect(masterGain); masterGain.connect(audioContext.destination);
+          masterGain.gain.value = masterVolume; sfxGain.gain.value = sfxVolume * 0.8; ambienceGain.gain.value = 0.018;
+          const osc = audioContext.createOscillator();
+          const filter = audioContext.createBiquadFilter();
+          const lfo = audioContext.createOscillator();
+          const lfoGain = audioContext.createGain();
+          osc.type = 'sine'; osc.frequency.value = 48; filter.type = 'lowpass'; filter.frequency.value = 115;
+          lfo.frequency.value = 0.12; lfoGain.gain.value = 18;
+          lfo.connect(lfoGain); lfoGain.connect(filter.frequency); osc.connect(filter); filter.connect(ambienceGain);
+          osc.start(); lfo.start();
+        }
+        if(audioContext.state === 'suspended') audioContext.resume();
+      } catch(err) { console.warn('Audio unavailable', err); }
+    }
+    function tone(freq=160, duration=0.12, type='triangle', volume=0.15){
+      try{
+        startAudio(); if(!audioContext || !sfxGain) return;
+        const osc=audioContext.createOscillator(), gain=audioContext.createGain();
+        const now=audioContext.currentTime;
+        osc.type=type; osc.frequency.setValueAtTime(freq,now); osc.frequency.exponentialRampToValueAtTime(Math.max(35,freq*0.52),now+duration);
+        gain.gain.setValueAtTime(volume,now); gain.gain.exponentialRampToValueAtTime(0.001,now+duration);
+        osc.connect(gain); gain.connect(sfxGain); osc.start(now); osc.stop(now+duration+0.02);
+      }catch(err){/* audio is optional */}
+    }
+    masterInput.addEventListener('input',()=>{masterVolume=Number(masterInput.value)/100;masterOut.textContent=masterInput.value+'%';if(masterGain)masterGain.gain.value=masterVolume;});
+    sfxInput.addEventListener('input',()=>{sfxVolume=Number(sfxInput.value)/100;sfxOut.textContent=sfxInput.value+'%';if(sfxGain)sfxGain.gain.value=sfxVolume*0.8;});
+
+    function makeTextTexture(text, bg='#17314d', fg='#e9faff', fontSize=58){
+      const c=document.createElement('canvas');c.width=512;c.height=128;
+      const ctx=c.getContext('2d');
+      ctx.fillStyle=bg;ctx.fillRect(0,0,c.width,c.height);
+      ctx.strokeStyle='#5bdcf0';ctx.lineWidth=5;ctx.strokeRect(3,3,c.width-6,c.height-6);
+      ctx.fillStyle=fg;ctx.font=`900 ${fontSize}px system-ui, sans-serif`;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(text,c.width/2,c.height/2,470);
+      const tex=new THREE.CanvasTexture(c);tex.colorSpace=THREE.SRGBColorSpace;return tex;
+    }
+    function createArena(){
+      scene.background=new THREE.Color(0x080e1b);scene.fog=new THREE.Fog(0x080e1b,22,48);
+      scene.add(new THREE.HemisphereLight(0xc5efff,0x15162b,2.1));
+      const key=new THREE.DirectionalLight(0xffffff,2.1);key.position.set(6,13,5);scene.add(key);
+      const cyan=new THREE.PointLight(0x19d9ff,35,25);cyan.position.set(-5,5,-4);scene.add(cyan);
+      const amber=new THREE.PointLight(0xff9f43,28,22);amber.position.set(6,4,5);scene.add(amber);
+      const floor=new THREE.Mesh(new THREE.PlaneGeometry(34,34),stdMat(0x18263d,0.88,0.15));floor.rotation.x=-Math.PI/2;floor.position.y=-0.08;scene.add(floor);
+      const grid=new THREE.GridHelper(34,34,0x22b4d2,0x293d5c);grid.position.y=-0.065;scene.add(grid);
+      const ring=new THREE.Mesh(new THREE.TorusGeometry(11.9,0.11,10,100),new THREE.MeshStandardMaterial({color:0x17cce9,emissive:0x087d9a,emissiveIntensity:2,metalness:0.65}));ring.rotation.x=Math.PI/2;ring.position.y=0.02;scene.add(ring);
+      const pillarMat=stdMat(0x2b405e,0.4,0.48),glowMat=new THREE.MeshStandardMaterial({color:0x32dcf4,emissive:0x0789bd,emissiveIntensity:1.8});
+      for(const x of [-9,9]) for(const z of [-9,9]){
+        const p=new THREE.Mesh(new THREE.BoxGeometry(0.9,5,0.9),pillarMat);p.position.set(x,2.4,z);scene.add(p);
+        const cap=new THREE.Mesh(new THREE.BoxGeometry(1.02,0.13,1.02),glowMat);cap.position.set(x,4.92,z);scene.add(cap);
+      }
+      const dais=new THREE.Mesh(new THREE.CylinderGeometry(3.1,3.1,0.12,48),stdMat(0x263e5a,0.42,0.6));dais.position.y=-0.015;scene.add(dais);
+      const daisRing=new THREE.Mesh(new THREE.TorusGeometry(3.16,0.075,8,64),glowMat);daisRing.rotation.x=Math.PI/2;daisRing.position.y=0.08;scene.add(daisRing);
+      for(let i=0;i<8;i++){const a=i*Math.PI/4;const post=new THREE.Mesh(new THREE.CylinderGeometry(0.12,0.18,2.4,8),stdMat(i%2?0x34476b:0x51345a,0.4,0.4));post.position.set(Math.cos(a)*11.5,1.15,Math.sin(a)*11.5);scene.add(post);}
+      // A few waist-high cover blocks give the arena a little shape.
+      for(const [x,z,r] of [[-5,-3,.4],[5,-3,-.4],[-5,4,-.4],[5,4,.4]]){const box=new THREE.Mesh(new THREE.BoxGeometry(1.5,.9,1.2),stdMat(0x293b55,.7,.25));box.position.set(x,.45,z);box.rotation.y=r;scene.add(box);}
+    }
+    function makeBot(x,z,dummy=false){
+      const root=new THREE.Group();root.position.set(x,0,z);scene.add(root);
+      const armor=stdMat(dummy?0x9ca3af:0x7350c8,0.4,0.38),torsoMat=stdMat(dummy?0xb08a5d:0x263d62,0.44,0.48),limb=stdMat(dummy?0x795b3c:0x27344c,0.48,0.28);
+      const eye=new THREE.MeshStandardMaterial({color:0x7df9ff,emissive:0x20dfff,emissiveIntensity:2.4});
+      const add=(parent,geo,mat,pos)=>{const m=new THREE.Mesh(geo,mat);m.position.set(...pos);parent.add(m);return m;};
+      // A linked, articulated low-poly character. Each pivot has its own damped
+      // angular velocity, allowing hits to make the bot visibly flop and recover.
+      const body=new THREE.Group();body.position.y=1.34;root.add(body);
+      add(body,new THREE.BoxGeometry(.78,1,.43),torsoMat,[0,0,0]);
+      add(body,new THREE.BoxGeometry(.34,.34,.12),armor,[0,.02,-.25]);
+      add(body,new THREE.BoxGeometry(.42,.12,.08),eye,[0,.2,-.275]);
+      const joints=[];
+      function joint(parent,pos,kind,side=0){const node=new THREE.Group();node.position.set(...pos);parent.add(node);const j={node,kind,side,velocity:new THREE.Vector3(),target:new THREE.Vector3()};joints.push(j);return node;}
+      const headPivot=joint(body,[0,.48,0],'head');
+      add(headPivot,new THREE.SphereGeometry(.29,18,14),armor,[0,.25,0]);
+      add(headPivot,new THREE.BoxGeometry(.4,.1,.07),eye,[0,.27,-.255]);
+      add(headPivot,new THREE.BoxGeometry(.19,.08,.08),torsoMat,[0,.05,-.28]);
+      const shoulders=[],elbows=[],hips=[],knees=[];
+      for(const side of [-1,1]){
+        const shoulder=joint(body,[side*.49,.30,0],'arm',side);shoulders.push(shoulder);
+        add(shoulder,new THREE.CapsuleGeometry(.115,.30,4,8),limb,[0,-.19,0]);
+        const elbow=joint(shoulder,[0,-.38,0],'elbow',side);elbows.push(elbow);
+        add(elbow,new THREE.CapsuleGeometry(.095,.28,4,8),armor,[0,-.17,-.015]);
+        add(elbow,new THREE.SphereGeometry(.12,12,10),limb,[0,-.37,-.035]);
+        const hip=joint(body,[side*.22,-.50,0],'leg',side);hips.push(hip);
+        add(hip,new THREE.CapsuleGeometry(.14,.30,4,8),limb,[0,-.19,0]);
+        const knee=joint(hip,[0,-.40,0],'knee',side);knees.push(knee);
+        add(knee,new THREE.CapsuleGeometry(.115,.29,4,8),armor,[0,-.18,0]);
+        add(knee,new THREE.BoxGeometry(.27,.14,.39),torsoMat,[0,-.37,-.07]);
+      }
+      const e={root,body,hp:dummy?999:90,max:dummy?999:90,dummy,dead:false,vel:new THREE.Vector3(),fallVelocityY:0,
+        attackCooldown:.25,attackWindup:0,attackSide:1,attackDidHit:false,stunTimer:0,ragdoll:false,ragdollTimer:0,
+        fade:0,flash:0,joints,shoulders,elbows,hips,knees,rootSpin:new THREE.Vector3(),remove:false,baseScale:1};
+      enemies.push(e);return e;
+    }
+    function spawnRandomBot(dummy=false){const a=Math.random()*Math.PI*2,r=5+Math.random()*3;return makeBot(Math.cos(a)*r,Math.sin(a)*r,dummy);}
+    function spawnWave(){const count=Math.min(7,2+wave);for(let i=0;i<count;i++)spawnRandomBot(false);say(`WAVE ${wave}: ${count} bots entering the arena.`);tone(330,.22,'square',.12);}
+    function addProp(kind,x,z){
+      if(props.length>=40){say('Spawn limit reached. Clear props to make room.');return;}
+      let mesh;
+      if(kind==='crate'){mesh=new THREE.Mesh(new THREE.BoxGeometry(.85,.85,.85),stdMat(0xa66c38,.8,.05));}
+      else if(kind==='barrel'){mesh=new THREE.Mesh(new THREE.CylinderGeometry(.39,.39,.95,14),stdMat(0x367a8e,.5,.35));}
+      else{mesh=new THREE.Mesh(new THREE.SphereGeometry(.43,20,16),new THREE.MeshStandardMaterial({color:0x67e8f9,emissive:0x0b789c,emissiveIntensity:1.2,roughness:.2,metalness:.3}));}
+      mesh.position.set(x,1.0,z);scene.add(mesh);props.push({mesh,vel:new THREE.Vector3((Math.random()-.5)*2,2+Math.random()*1.5,(Math.random()-.5)*2),spin:new THREE.Vector3(Math.random(),Math.random(),Math.random()),kind});
+    }
+    function clearSpawned(){
+      for(let i=enemies.length-1;i>=0;i--){scene.remove(enemies[i].root);enemies.splice(i,1);}
+      for(const p of props)scene.remove(p.mesh);props.length=0;
+      for(const p of particles)scene.remove(p.mesh);particles.length=0;
+    }
+    function burst(position,color=0x5de9ff,count=14){
+      for(let i=0;i<count;i++){
+        const mesh=new THREE.Mesh(new THREE.SphereGeometry(.035+Math.random()*.045,6,6),new THREE.MeshBasicMaterial({color}));mesh.position.copy(position);scene.add(mesh);
+        particles.push({mesh,vel:new THREE.Vector3((Math.random()-.5)*4,Math.random()*3.5,(Math.random()-.5)*4),life:.28+Math.random()*.35});
+      }
+    }
+    function updateHUD(){
+      if(!hudCtx)return;
+      hudCtx.clearRect(0,0,hudCanvas.width,hudCanvas.height);
+      hudCtx.fillStyle='rgba(5,13,27,.82)';hudCtx.fillRect(0,0,1024,256);
+      hudCtx.strokeStyle='#4bd9ee';hudCtx.lineWidth=7;hudCtx.strokeRect(4,4,1016,248);
+      hudCtx.fillStyle='#eafaff';hudCtx.font='900 43px system-ui';hudCtx.textAlign='left';hudCtx.fillText('RIFT ARENA',30,62);
+      hudCtx.font='800 30px system-ui';hudCtx.fillStyle='#a7c7df';hudCtx.fillText(`${mode.toUpperCase()}  ·  WAVE ${wave}  ·  SCORE ${score}`,30,112);
+      hudCtx.fillStyle='#263a54';hudCtx.fillRect(30,150,470,34);hudCtx.fillStyle=playerHP<30?'#fb7185':'#35d9a2';hudCtx.fillRect(30,150,470*playerHP/100,34);
+      hudCtx.fillStyle='#f4fbff';hudCtx.font='800 27px system-ui';hudCtx.fillText(`HEALTH ${Math.ceil(playerHP)}%`,530,177);
+      hudCtx.fillStyle='#9fb7cd';hudCtx.font='22px system-ui';hudCtx.fillText(menuVisible?'Aim at menu buttons and press trigger · Hold grip to block':'Aim and trigger for an energy pulse · Press B/Y for menu',30,224);
+      hudTexture.needsUpdate=true;
+    }
+    function createHUD(){
+      hudCanvas=document.createElement('canvas');hudCanvas.width=1024;hudCanvas.height=256;hudCtx=hudCanvas.getContext('2d');hudTexture=new THREE.CanvasTexture(hudCanvas);hudTexture.colorSpace=THREE.SRGBColorSpace;
+      hudMaterial=new THREE.MeshBasicMaterial({map:hudTexture,transparent:true,depthTest:false});
+      const panel=new THREE.Mesh(new THREE.PlaneGeometry(.95,.238),hudMaterial);panel.position.set(0,-.57,-1.35);camera.add(panel);updateHUD();
+    }
+    function addMenuButton(label,x,y,action){
+      const tex=makeTextTexture(label,'#15314c','#effbff',47);
+      const mat=new THREE.MeshBasicMaterial({map:tex,transparent:false,side:THREE.DoubleSide});
+      const mesh=new THREE.Mesh(new THREE.PlaneGeometry(.49,.105),mat);mesh.position.set(x,y,.012);menuGroup.add(mesh);mesh.userData.action=action;mesh.userData.baseScale=1;buttons3D.push(mesh);
+    }
+    function createMenu(){
+      menuGroup=new THREE.Group();camera.add(menuGroup);menuGroup.position.set(.66,.03,-1.32);menuGroup.rotation.y=-.12;
+      const panel=new THREE.Mesh(new THREE.PlaneGeometry(1.12,1.28),new THREE.MeshBasicMaterial({color:0x081629,transparent:true,opacity:.94,side:THREE.DoubleSide}));panel.position.z=-.015;menuGroup.add(panel);
+      const title=new THREE.Mesh(new THREE.PlaneGeometry(1.0,.13),new THREE.MeshBasicMaterial({map:makeTextTexture('RIFT CONTROL','#0c2036','#75ecff',52),side:THREE.DoubleSide}));title.position.set(0,.54,.01);menuGroup.add(title);
+      const rows=[
+        ['ARENA MODE','SANDBOX MODE',()=>startArena(),()=>setMode('sandbox')],
+        ['SPAWN BOT','TRAINING DUMMY',()=>spawnMenu('bot'),()=>spawnMenu('dummy')],
+        ['SPAWN CRATE','BOUNCY ORB',()=>spawnMenu('crate'),()=>spawnMenu('orb')],
+        ['CLEAR SPAWNS','RESTART ARENA',()=>{clearSpawned();say('Spawned objects cleared.');},()=>resetGame()],
+        ['MASTER VOL −','MASTER VOL +',()=>changeVolume('master',-.1),()=>changeVolume('master',.1)],
+        ['SFX VOL −','SFX VOL +',()=>changeVolume('sfx',-.1),()=>changeVolume('sfx',.1)]
+      ];
+      rows.forEach((row,i)=>{const y=.39-i*.17;addMenuButton(row[0],-.255,y,row[2]);addMenuButton(row[1],.255,y,row[3]);});
+      addMenuButton('HIDE MENU',0,-.58,()=>toggleMenu(false));
+      menuGroup.visible=true;
+    }
+    function changeVolume(which,delta){
+      startAudio();if(which==='master'){masterVolume=clamp(masterVolume+delta,0,1);masterInput.value=Math.round(masterVolume*100);masterOut.textContent=masterInput.value+'%';if(masterGain)masterGain.gain.value=masterVolume;}
+      else{sfxVolume=clamp(sfxVolume+delta,0,1);sfxInput.value=Math.round(sfxVolume*100);sfxOut.textContent=sfxInput.value+'%';if(sfxGain)sfxGain.gain.value=sfxVolume*.8;}
+      say(`${which==='master'?'Master':'Combat'} volume: ${Math.round((which==='master'?masterVolume:sfxVolume)*100)}%.`);tone(420,.07,'sine',.07);
+    }
+    function toggleMenu(force){menuVisible=typeof force==='boolean'?force:!menuVisible;menuGroup.visible=menuVisible;updateHUD();}
+    function setMode(next){
+      mode=next;nextWaveTimer=0;
+      if(mode==='sandbox'){say('Sandbox mode: spawn bots and props from the menu.');}
+      else{const live=enemies.filter(e=>!e.dead&&!e.dummy&&!e.remove).length;if(live===0)spawnWave();say('Arena mode: survive the waves.');}
+      updateHUD();
+    }
+    function spawnMenu(kind){
+      if(mode!=='sandbox')setMode('sandbox');
+      const p=rig.position;const dir=getHeadForward();const x=p.x+dir.x*4,z=p.z+dir.z*4;
+      if(kind==='bot'||kind==='dummy'){makeBot(x+(Math.random()-.5)*1.3,z+(Math.random()-.5)*1.3,kind==='dummy');say(kind==='bot'?'Enemy bot deployed.':'Training dummy deployed.');tone(260,.1,'square',.1);}
+      else{addProp(kind,x,z);say(`${kind.toUpperCase()} spawned.`);tone(190,.1,'triangle',.1);}
+      updateHUD();
+    }
+    function startArena(){
+      clearSpawned();score=0;wave=1;playerHP=100;knockoutTimer=0;nextWaveTimer=0;mode='arena';spawnWave();toggleMenu(false);updateHUD();
+    }
+    function resetGame(){clearSpawned();score=0;wave=1;playerHP=100;knockoutTimer=0;paused=false;nextWaveTimer=0;mode='arena';spawnWave();toggleMenu(false);updateHUD();}
+    function getHeadForward(){
+      camera.getWorldDirection(forward);forward.y=0;if(forward.lengthSq()<.001)forward.set(0,0,-1);return forward.normalize();
+    }
+    function getAimDirection(object){object.getWorldQuaternion(_worldQuat);tempDirection.set(0,0,-1).applyQuaternion(_worldQuat).normalize();return tempDirection;}
+    const _worldQuat = new THREE.Quaternion();
+    function makeBotRagdoll(e, impulse, permanent=false){
+      e.ragdoll=true;e.ragdollTimer=permanent?99:0.82;e.stunTimer=Math.max(e.stunTimer,.7);e.attackWindup=0;e.attackDidHit=true;
+      e.fallVelocityY=Math.max(e.fallVelocityY,permanent?1.05:1.35);
+      const side=Math.random()<.5?-1:1;
+      e.rootSpin.set((Math.random()-.5)*2.8, (Math.random()-.5)*1.8, side*(1.8+Math.random()*2.2));
+      for(const j of e.joints){
+        j.velocity.x+=(Math.random()-.5)*8+(impulse?.z||0)*.10;
+        j.velocity.y+=(Math.random()-.5)*6;
+        j.velocity.z+=(Math.random()-.5)*8+(impulse?.x||0)*.10;
+      }
+    }
+    function applyBotHit(e, impulse, damage=30){
+      if(e.dummy){e.flash=.22;e.vel.add(impulse);makeBotRagdoll(e,impulse,false);burst(new THREE.Vector3(e.root.position.x,1.45,e.root.position.z),0x6deaff,12);tone(145,.14,'triangle',.18);say('Training dummy knocked off balance.');return;}
+      e.hp-=damage;e.flash=.2;e.vel.add(impulse);makeBotRagdoll(e,impulse,e.hp<=0);
+      burst(new THREE.Vector3(e.root.position.x,1.4,e.root.position.z),0x6deaff,16);tone(115+Math.random()*70,.15,'triangle',.2);
+      if(e.hp<=0){e.dead=true;e.fade=3.2;e.ragdoll=true;e.ragdollTimer=99;score+=100;burst(new THREE.Vector3(e.root.position.x,1.25,e.root.position.z),0xffbd59,18);tone(460,.2,'square',.14);say('BOT DISABLED · +100 SCORE');}
+      else say('Energy pulse connected · '+damage+' damage');
+    }
+    function tryPulseAt(handPosition, direction=null){
+      if(!inVR||paused||knockoutTimer>0)return;
+      let target=null,best=direction?2.8:2.2;
+      for(const e of enemies){if(e.dead||e.remove)continue;
+        const body=new THREE.Vector3(e.root.position.x,1.35,e.root.position.z);
+        const d=body.distanceTo(handPosition);
+        if(d>best)continue;
+        if(direction){const to=body.clone().sub(handPosition).normalize();if(direction.dot(to)<.52)continue;}
+        best=d;target=e;
+      }
+      if(target){
+        const shove=new THREE.Vector3(target.root.position.x-rig.position.x,0,target.root.position.z-rig.position.z).normalize().multiplyScalar(target.dummy?2.2:5.8);
+        applyBotHit(target,shove,30);
+      } else {
+        // Prop hits use a slightly wider reach so sandbox objects feel satisfying.
+        for(const p of props){const d=p.mesh.position.distanceTo(handPosition);if(d<1.05){const kick=direction?direction.clone():new THREE.Vector3(0,0,-1);p.vel.add(kick.multiplyScalar(5));p.vel.y+=2;burst(p.mesh.position,0x7dd3fc,7);tone(180,.09,'triangle',.1);break;}}
+      }
+      updateHUD();
+    }
+    function pulseFromObject(object){const pos=object.getWorldPosition(new THREE.Vector3());const dir=getAimDirection(object);tryPulseAt(pos,dir);}
+
+    function setupXRInputs(){
+      for(let i=0;i<2;i++){
+        const controller=renderer.xr.getController(i);rig.add(controller);controllers.push(controller);
+        // Self-contained low-poly controller/hand proxy: no optional addon downloads.
+        const rayGrip=new THREE.Group(); controller.add(rayGrip);
+        const rayPalm=new THREE.Mesh(new THREE.SphereGeometry(.075,12,10),stdMat(0x173b58,.3,.45));rayPalm.position.set(0,-.015,-.09);rayGrip.add(rayPalm);
+        const rayHandle=new THREE.Mesh(new THREE.CylinderGeometry(.035,.045,.18,10),stdMat(0x37d9ef,.28,.55));rayHandle.rotation.x=Math.PI/2;rayHandle.position.set(0,-.04,.015);rayGrip.add(rayHandle);
+        controller.addEventListener('selectstart',()=>{
+          startAudio();
+          if(menuVisible){activateMenu(controller);}else{pulseFromObject(controller);}
+        });
+        controller.addEventListener('squeezestart',()=>{controller.userData.squeezeHeld=true;blockHeld=true;});
+        controller.addEventListener('squeezeend',()=>{controller.userData.squeezeHeld=false;blockHeld=controllers.some(c=>c.userData.squeezeHeld);});
+        controller.addEventListener('connected',e=>{controller.userData.inputSource=e.data;controller.userData.squeezeHeld=false;});
+        controller.addEventListener('disconnected',()=>{controller.userData.inputSource=null;controller.userData.squeezeHeld=false;});
+        // The beam makes menu aiming discoverable; it is hidden while fighting.
+        const beamGeo=new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0),new THREE.Vector3(0,0,-2.5)]);
+        const beam=new THREE.Line(beamGeo,new THREE.LineBasicMaterial({color:0x65eaff,transparent:true,opacity:.75}));controller.add(beam);rays.push(beam);
+        const grip=renderer.xr.getControllerGrip(i);rig.add(grip);grips.push(grip);
+        const glove=new THREE.Group();grip.add(glove);
+        const gloveMat=stdMat(i===0?0x176b89:0x5b438e,.34,.42);
+        const cuff=new THREE.Mesh(new THREE.CylinderGeometry(.055,.075,.16,12),stdMat(0x15243b,.38,.55));cuff.rotation.x=Math.PI/2;cuff.position.z=.035;glove.add(cuff);
+        const palm=new THREE.Mesh(new THREE.BoxGeometry(.14,.16,.075),gloveMat);palm.position.z=-.055;glove.add(palm);
+        const knuckles=new THREE.Mesh(new THREE.SphereGeometry(.078,12,10),stdMat(0x81efff,.25,.5));knuckles.position.set(0,.045,-.11);glove.add(knuckles);
+        for(let f=0;f<3;f++){const finger=new THREE.Mesh(new THREE.CapsuleGeometry(.018,.075,3,6),gloveMat);finger.position.set((f-1)*.04,.105,-.105);finger.rotation.x=-.25;glove.add(finger);}
+        const hand=renderer.xr.getHand(i);rig.add(hand);hands.push(hand);
+      }
+    }
+    function activateMenu(controller){
+      controller.updateMatrixWorld(true);menuGroup.updateMatrixWorld(true);
+      const origin=controller.getWorldPosition(tempOrigin);const direction=getAimDirection(controller);
+      raycaster.set(origin,direction);raycaster.far=3.5;
+      const hits=raycaster.intersectObjects(buttons3D,false);
+      if(hits.length&&menuVisible){hits[0].object.userData.action();tone(520,.06,'sine',.07);}else if(!menuVisible){pulseFromObject(controller);}
+    }
+    function updateControllerRays(){
+      rays.forEach(ray=>ray.visible=menuVisible);
+      if(!menuVisible)return;
+    }
+    function updateTrackedHands(frame,dt){
+      if(!frame)return;
+      const session=renderer.xr.getSession();if(!session)return;
+      const ref=renderer.xr.getReferenceSpace();if(!ref)return;
+      rig.updateMatrixWorld(true);
+      let idx=0;
+      for(const source of session.inputSources){
+        if(!source.hand)continue;
+        if(idx>1)continue;
+        const thumb=source.hand.get('thumb-tip'),index=source.hand.get('index-finger-tip'),wrist=source.hand.get('wrist');
+        if(thumb&&index){
+          const a=frame.getJointPose(thumb,ref),b=frame.getJointPose(index,ref),w=wrist?frame.getJointPose(wrist,ref):null;
+          if(a&&b){
+            const pa=new THREE.Vector3(a.transform.position.x,a.transform.position.y,a.transform.position.z).applyMatrix4(rig.matrixWorld);
+            const pb=new THREE.Vector3(b.transform.position.x,b.transform.position.y,b.transform.position.z).applyMatrix4(rig.matrixWorld);
+            const pinching=pa.distanceTo(pb)<.035;
+            if(pinching&&!handPinching[idx]){
+              const mid=pa.clone().add(pb).multiplyScalar(.5);let selected=false;
+              if(menuVisible&&w){
+                const wristWorld=new THREE.Vector3(w.transform.position.x,w.transform.position.y,w.transform.position.z).applyMatrix4(rig.matrixWorld);
+                const handDirection=pb.clone().sub(wristWorld).normalize();menuGroup.updateMatrixWorld(true);raycaster.set(wristWorld,handDirection);raycaster.far=3.2;
+                const hits=raycaster.intersectObjects(buttons3D,false);
+                if(hits.length){hits[0].object.userData.action();tone(520,.06,'sine',.07);selected=true;}
+              }
+              if(!selected)tryPulseAt(mid,null);
+            }
+            handPinching[idx]=pinching;
+          }
+        }
+        idx++;
+      }
+    }
+    function updateGamepadControls(dt){
+      const session=renderer.xr.getSession();if(!session)return;
+      let moveX=0,moveY=0,turnX=0,blockNow=false;
+      for(const src of session.inputSources){
+        if(!src.gamepad)continue;
+        const gp=src.gamepad,axes=gp.axes||[];
+        const useThumbstick=axes.length>=4&&(Math.abs(axes[2]||0)+Math.abs(axes[3]||0)>.08);
+        const x=useThumbstick?axes[2]:(axes[0]||0),y=useThumbstick?axes[3]:(axes[1]||0);
+        if(src.handedness==='left'){moveX=x||0;moveY=y||0;}
+        if(src.handedness==='right'){turnX=x||0;}
+        blockNow=blockNow||!!gp.buttons?.[1]?.pressed;
+        const menuButton=!!gp.buttons?.[4]?.pressed;if(menuButton&&!src._menuWasDown)toggleMenu();src._menuWasDown=menuButton;
+      }
+      blockHeld=blockHeld||blockNow;
+      if(Math.abs(turnX)>.72&&snapCooldown<=0){rig.rotation.y-=Math.sign(turnX)*Math.PI/6;snapCooldown=.28;}
+      const len=Math.hypot(moveX,moveY);if(len>.12){getHeadForward();right.set(-forward.z,0,forward.x);moveVec.set(0,0,0);moveVec.addScaledVector(forward,-moveY);moveVec.addScaledVector(right,moveX);moveVec.normalize();const speed=3.2;rig.position.addScaledVector(moveVec,speed*dt);}
+      snapCooldown=Math.max(0,snapCooldown-dt);
+      const r=Math.hypot(rig.position.x,rig.position.z);if(r>arenaRadius){rig.position.x*=arenaRadius/r;rig.position.z*=arenaRadius/r;}
+      // Clear block state each frame; squeeze events and the gamepad hold can set it again.
+      blockHeld=blockNow||controllers.some(c=>c.userData.squeezeHeld);
+    }
+        function updateEnemies(dt,time){
+      const player=rig.position;
+      for(const e of enemies){
+        if(e.remove)continue;
+        const dx=player.x-e.root.position.x,dz=player.z-e.root.position.z,d=Math.hypot(dx,dz);
+        if(e.dead){
+          e.fade-=dt;e.ragdoll=true;
+          e.rootSpin.multiplyScalar(Math.exp(-1.9*dt));
+          e.root.rotation.x=clamp(e.root.rotation.x+e.rootSpin.x*dt,-1.25,1.25);
+          e.root.rotation.y+=e.rootSpin.y*dt;e.root.rotation.z=clamp(e.root.rotation.z+e.rootSpin.z*dt,-1.4,1.4);
+          e.vel.multiplyScalar(Math.exp(-2.2*dt));e.root.position.addScaledVector(e.vel,dt);
+          e.fallVelocityY-=9.8*dt;e.root.position.y+=e.fallVelocityY*dt;
+          if(e.root.position.y<0){e.root.position.y=0;e.fallVelocityY=0;e.rootSpin.multiplyScalar(.45);}
+          for(const j of e.joints){
+            j.target.set(j.kind==='arm'?.8:j.kind==='elbow'?.45:0,0,j.side*(j.kind==='arm'?.25:0));
+            j.velocity.x+=(j.target.x-j.node.rotation.x)*2.3*dt;j.velocity.y+=(j.target.y-j.node.rotation.y)*2.3*dt;j.velocity.z+=(j.target.z-j.node.rotation.z)*2.3*dt;
+            j.velocity.multiplyScalar(Math.exp(-2.8*dt));j.node.rotation.x+=j.velocity.x*dt;j.node.rotation.y+=j.velocity.y*dt;j.node.rotation.z+=j.velocity.z*dt;
+          }
+          if(e.fade<=0){e.remove=true;scene.remove(e.root);}continue;
+        }
+        if(e.ragdoll){
+          e.ragdollTimer-=dt;e.rootSpin.multiplyScalar(Math.exp(-4.2*dt));
+          e.root.rotation.x+=e.rootSpin.x*dt;e.root.rotation.z+=e.rootSpin.z*dt;e.root.rotation.y+=e.rootSpin.y*dt;
+          e.root.rotation.x=clamp(e.root.rotation.x,-1.25,1.25);e.root.rotation.z=clamp(e.root.rotation.z,-1.25,1.25);
+          e.fallVelocityY-=9.8*dt;e.root.position.y+=e.fallVelocityY*dt;
+          if(e.root.position.y<0){e.root.position.y=0;e.fallVelocityY=0;e.rootSpin.multiplyScalar(.35);}
+          e.vel.multiplyScalar(Math.exp(-2.5*dt));e.root.position.x+=e.vel.x*dt;e.root.position.z+=e.vel.z*dt;
+          if(e.ragdollTimer<=0){e.ragdoll=false;e.rootSpin.set(0,0,0);e.fallVelocityY=0;e.stunTimer=.25;}
+        }else{
+          // Ease the body back upright after its knockdown while preserving its facing direction.
+          const standEase=1-Math.exp(-7.5*dt);e.root.rotation.x+=(0-e.root.rotation.x)*standEase;e.root.rotation.z+=(0-e.root.rotation.z)*standEase;
+          e.attackCooldown=Math.max(0,e.attackCooldown-dt);e.stunTimer=Math.max(0,e.stunTimer-dt);
+          if(!e.dummy&&e.stunTimer<=0&&d>1.5&&d<25){
+            const speed=e.attackWindup>0?0.35:1.65;
+            e.root.position.x+=(dx/d)*speed*dt;e.root.position.z+=(dz/d)*speed*dt;
+            e.root.rotation.y=Math.atan2(-dx,-dz);
+          }
+          if(!e.dummy&&e.stunTimer<=0&&d<1.78&&e.attackCooldown<=0&&e.attackWindup<=0){
+            e.attackCooldown=1.25;e.attackWindup=.34;e.attackSide=Math.random()<.5?0:1;e.attackDidHit=false;
+            tone(230,.07,'square',.035);
+          }
+          if(e.attackWindup>0){
+            e.attackWindup=Math.max(0,e.attackWindup-dt);
+            if(e.attackWindup===0&&!e.attackDidHit){
+              e.attackDidHit=true;
+              const px=player.x-e.root.position.x,pz=player.z-e.root.position.z,pd=Math.hypot(px,pz);
+              if(pd<1.95){
+                if(blockHeld){tone(225,.09,'square',.07);burst(new THREE.Vector3(player.x,1.3,player.z),0x4abde9,6);e.vel.x-=px/Math.max(.01,pd)*2.2;e.vel.z-=pz/Math.max(.01,pd)*2.2;say('Shield blocked the bot!');}
+                else{playerHP=Math.max(0,playerHP-10);tone(78,.13,'sawtooth',.13);const away=new THREE.Vector3(px,0,pz).normalize();rig.position.addScaledVector(away,.12);say('Bot landed a hit! Hold either grip to shield.');if(playerHP<=0&&knockoutTimer<=0){knockoutTimer=2.3;say('KNOCKDOWN · recovering…');}}
+              }
+            }
+          }
+          if(!e.dummy){
+            const walking=d>1.7&&d<25&&e.stunTimer<=0;
+            const swing=walking?Math.sin(time*8.5+(e.root.position.x*.3))*.42:Math.sin(time*2.3)*.035;
+            e.body.position.y=1.34+(walking?Math.abs(Math.sin(time*8.5))*.045:Math.sin(time*2.1)*.012);
+            e.body.rotation.x=e.attackWindup>0?.09:(walking?Math.sin(time*8.5)*.035:0);
+            e.hips.forEach((hip,i)=>{const phase=i===0?Math.PI:0;const j=e.joints.find(q=>q.node===hip);j.target.set(walking?Math.sin(time*8.5+phase)*.46:swing*.08,0,0);});
+            e.knees.forEach((knee,i)=>{const j=e.joints.find(q=>q.node===knee);j.target.set(walking?Math.max(0,Math.sin(time*8.5+(i===0?Math.PI:0)))*.65:.03,0,0);});
+            e.shoulders.forEach((shoulder,i)=>{const j=e.joints.find(q=>q.node===shoulder);const attacking=e.attackWindup>0&&i===e.attackSide;j.target.set(attacking?1.25:(walking?-.12+swing*.20:.07),0,(i===0?-.08:.08));});
+            e.elbows.forEach((elbow,i)=>{const j=e.joints.find(q=>q.node===elbow);j.target.set(e.attackWindup>0&&i===e.attackSide?-.5:.28,0,0);});
+          }
+          const head=e.joints.find(j=>j.kind==='head');if(head)head.target.set(Math.sin(time*1.7)*.035,0,Math.sin(time*1.2)*.035);
+        }
+        // Spring-damped joint motion: stiff while standing, loose and floppy after impact.
+        for(const j of e.joints){
+          if(e.ragdoll&&!e.dead){
+            if(j.kind==='arm')j.target.set(.65,0,j.side*.18);
+            else if(j.kind==='elbow')j.target.set(.45,0,0);
+            else if(j.kind==='leg')j.target.set(-.22,0,0);
+            else if(j.kind==='knee')j.target.set(.42,0,0);
+            else if(j.kind==='head')j.target.set(.25,0,.12);
+          }
+          const stiffness=e.ragdoll?2.0:19.0,damping=e.ragdoll?2.5:8.5;
+          j.velocity.x+=(j.target.x-j.node.rotation.x)*stiffness*dt;
+          j.velocity.y+=(j.target.y-j.node.rotation.y)*stiffness*dt;
+          j.velocity.z+=(j.target.z-j.node.rotation.z)*stiffness*dt;
+          j.velocity.multiplyScalar(Math.exp(-damping*dt));
+          j.node.rotation.x+=j.velocity.x*dt;j.node.rotation.y+=j.velocity.y*dt;j.node.rotation.z+=j.velocity.z*dt;
+        }
+        if(e.flash>0){e.flash-=dt;e.root.children.forEach(o=>{if(o.material&&o.material.emissive)o.material.emissive.setHex(0x236b80);});}
+        else e.root.children.forEach(o=>{if(o.material&&o.material.emissive)o.material.emissive.setHex(0x000000);});
+      }
+      for(let i=enemies.length-1;i>=0;i--)if(enemies[i].remove)enemies.splice(i,1);
+      if(mode==='arena'){
+        const live=enemies.filter(e=>!e.dead&&!e.dummy&&!e.remove).length;
+        if(live===0&&nextWaveTimer===0)nextWaveTimer=2.3;
+        if(nextWaveTimer>0){nextWaveTimer-=dt;if(nextWaveTimer<=0){wave++;spawnWave();}}
+      }
+    }
+    function updateProps(dt){
+      for(const p of props){p.vel.y-=9.8*dt;p.mesh.position.addScaledVector(p.vel,dt);p.mesh.rotation.x+=p.spin.x*dt;p.mesh.rotation.y+=p.spin.y*dt;
+        if(p.mesh.position.y<.46){p.mesh.position.y=.46;if(Math.abs(p.vel.y)>1.1)p.vel.y*=-.48;else p.vel.y=0;p.vel.x*=.93;p.vel.z*=.93;}
+      }
+      for(let i=particles.length-1;i>=0;i--){const p=particles[i];p.life-=dt;p.vel.y-=5*dt;p.mesh.position.addScaledVector(p.vel,dt);p.mesh.scale.multiplyScalar(.94);if(p.life<=0){scene.remove(p.mesh);particles.splice(i,1);}}
+    }
+    function updatePlayer(dt){
+      updateGamepadControls(dt);
+      if(knockoutTimer>0){knockoutTimer-=dt;if(knockoutTimer<=0){playerHP=70;rig.position.set(0,0,7);say('Back in the arena · 70 health restored.');}}
+    }
+    function animate(time,frame){
+      if(!ready)return;
+      const dt=Math.min(clock.getDelta(),clockDeltaMax);
+      if(inVR&&!paused){
+        const elapsed=(time||performance.now())*.001;
+        updatePlayer(dt);updateTrackedHands(frame,dt);updateEnemies(dt,elapsed);updateProps(dt);updateControllerRays();
+        if(performance.now()-lastHUD>100){lastHUD=performance.now();updateHUD();}
+      }
+      if(renderer)renderer.render(scene,camera);
+    }
+
+    function onXRSessionStart(){
+      startAudio();inVR=true;
+      camera.position.set(0,0,0);
+      // local-floor has its origin on the floor. If the headset did not grant
+      // it, the local reference space begins near the viewer's head, so move
+      // the whole virtual room down by a normal standing eye-height offset.
+      rig.position.set(0,xrUsesLocalFloor?0:-1.62,7);rig.rotation.set(0,0,0);
+      startArena();toggleMenu(true);
+      say('VR ACTIVE. Move with the left stick, turn with the right stick, and use trigger or pinch to pulse.');
+    }
+    function onXRSessionEnd(){
+      inVR=false;camera.position.set(0,1.62,0);rig.position.set(0,0,7);
+      say('VR session ended. You can enter again using the browser VR control.');
+      if(renderer&&ready){offerInProgress=false;setTimeout(()=>offerBrowserVR(),900);}
+    }
+
+    async function attachXRSession(session){
+      if(!session)throw new Error('The browser did not provide an XR session.');
+      if(renderer.xr.isPresenting){
+        if(renderer.xr.getSession()===session)return;
+        throw new Error('Another immersive session is already active.');
+      }
+      say('VR accepted. Connecting headset tracking…');
+      try{
+        const enabled=Array.from(session.enabledFeatures||[]);
+        xrUsesLocalFloor=false;
+        // Request only the baseline local reference space. Quest reported that
+        // the prior session feature configuration was unsupported.
+        renderer.xr.setReferenceSpaceType('local');
+        await renderer.xr.setSession(session);
+        say('VR CONNECTED. Your headset and controllers are now driving the game.');
+      }catch(error){
+        console.error('Three.js could not attach the XR session:',error);
+        try{await session.end();}catch(_e){}
+        throw new Error('The browser accepted VR but the renderer could not attach it: '+(error.message||error));
+      }
+    }
+    let offerInProgress=false;
+    function showFallbackVRButton(reason){
+      vrButton.style.position='fixed';vrButton.style.display='flex';vrButton.style.visibility='visible';vrButton.style.opacity='1';vrButton.style.right='18px';vrButton.style.bottom='18px';vrButton.style.zIndex='2147483647';vrButton.disabled=false;
+      if(reason)say(reason);
+    }
+    function offerBrowserVR(){
+      // Do not call the non-standard offerSession() API here. Quest Browser
+      // exposes that as a browser-managed session offer on some builds, but
+      // the offered default configuration is rejected on this user's build.
+      // The interoperable WebXR path is requestSession() from a real click.
+      const xr=navigator.xr;
+      if(!window.isSecureContext||!xr){
+        showFallbackVRButton('WebXR is unavailable. Open this page in Meta Quest Browser over HTTPS.');
+        return;
+      }
+      offerInProgress=false;
+      showFallbackVRButton('Arena ready. Tap the VR button to request a standard immersive session.');
+      if(typeof xr.isSessionSupported==='function'){
+        xr.isSessionSupported('immersive-vr').then(ok=>{
+          if(!ok) say('This browser reports immersive VR is not supported for this page. Check HTTPS and browser permissions.');
+        }).catch(err=>console.warn('WebXR support check:',err));
+      }
+    }
+    async function init(){
+      try{
+        renderer=new THREE.WebGLRenderer({canvas,antialias:true,alpha:false,powerPreference:'high-performance'});
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.5));renderer.setSize(window.innerWidth,window.innerHeight,false);
+        renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.12;
+        renderer.xr.enabled=true;renderer.xr.setReferenceSpaceType('local');
+        renderer.xr.addEventListener('sessionstart',onXRSessionStart);
+        renderer.xr.addEventListener('sessionend',onXRSessionEnd);
+        vrButton.setAttribute('aria-label','Enter immersive VR');
+        vrButton.disabled=false;
+        vrButton.addEventListener('click',async()=>{
+          if(renderer.xr.isPresenting){const active=renderer.xr.getSession();if(active)await active.end();return;}
+          if(!navigator.xr){say('This browser does not expose WebXR. Open this page in Meta Quest Browser over HTTPS.');return;}
+          try{
+            vrButton.disabled=true;say('Requesting immersive VR permission…');startAudio();
+            const session=await navigator.xr.requestSession('immersive-vr');
+            await attachXRSession(session);
+          }catch(error){console.error('VR start failed:',error);say('Could not enter VR: '+(error.message||error.name)+'. Confirm Quest Browser permissions and HTTPS.');}
+          finally{vrButton.disabled=false;}
+        });
+        scene=new THREE.Scene();camera=new THREE.PerspectiveCamera(75,window.innerWidth/window.innerHeight,.08,70);
+        rig=new THREE.Group();scene.add(rig);rig.add(camera);camera.position.set(0,0,0);
+        createArena();setupXRInputs();createHUD();createMenu();clock=new THREE.Clock();ready=true;renderer.setAnimationLoop(animate);
+        // Show the arena immediately in the browser. Actual gameplay controls activate only in immersive VR.
+        camera.position.set(0,1.62,0);rig.position.set(0,0,7);startArena();toggleMenu(true);
+        window.addEventListener('resize',()=>{renderer.setSize(window.innerWidth,window.innerHeight,false);camera.aspect=window.innerWidth/window.innerHeight;camera.updateProjectionMatrix();});
+        // Use the standard WebXR entry flow. A webpage cannot force-create
+        // the browser's own toolbar button; the in-page button requests the
+        // session directly from a user click.
+        await offerBrowserVR();
+      }catch(err){console.error(err);say(`The 3D engine failed to start: ${err.message||err}. Check your connection and reload.`);vrButton.disabled=true;}
+    }
+    init();
+  </script>
+</body>
+</html>
